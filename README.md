@@ -6,7 +6,7 @@ Pause and resume **Proxmox LXCs and QEMU VMs**, selected by an exact tag or an e
 
 ## Install
 
-Runtime requires only **`lxc-freeze-thaw.py` and `heater_gpu.py`**, in the same directory. There are no third-party Python dependencies, shell wrappers, or JSON configuration files. All settings are command-line options.
+Runtime requires only **`lxc-freeze-thaw.py`**. GPU discovery, clock control, and VM status verification are bundled in the script. There are no third-party Python dependencies, shell wrappers, or JSON configuration files. All settings are command-line options.
 
 Requirements:
 
@@ -14,16 +14,16 @@ Requirements:
 - For optional GPU control: NVIDIA drivers and `nvidia-smi` where the GPU is controlled. VFIO-passthrough GPUs normally require QEMU Guest Agent and NVIDIA tools inside the VM.
 - A writable directory for the shared lock and diagnostic/GPU receipt state; defaults to the script directory. Use the same `--state-dir` for every invocation controlling overlapping guests or GPUs.
 
-Clone on your workstation and copy the two runtime files to your Proxmox host (replace `proxmox-host`):
+Clone on your workstation and copy the script to your Proxmox host (replace `proxmox-host`):
 
 ```bash
 git clone https://github.com/Jefferderp/lxc-freeze-thaw.git
 cd lxc-freeze-thaw
 ssh root@proxmox-host 'mkdir -p /root/sh'
-scp -p lxc-freeze-thaw.py heater_gpu.py root@proxmox-host:/root/sh/
+scp -p lxc-freeze-thaw.py root@proxmox-host:/root/sh/
 ```
 
-Keep both files from the same version, including in CPU-only mode: `heater_gpu.py` also provides VM status verification. Before replacing files, stop external callers and wait for active commands to finish. Direct copying is not transactional; keep callers stopped if a copy fails. Back up old files if rollback is needed. Copying or reverting files does not change guest state or reset GPU clocks.
+The old separate GPU helper is no longer needed. Before replacing the script, stop external callers and wait for active commands to finish. Direct copying is not transactional; keep callers stopped if a copy fails. Back up old files if rollback is needed. Copying or reverting files does not change guest state or reset GPU clocks.
 
 ## Quick start
 
