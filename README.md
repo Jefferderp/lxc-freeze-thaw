@@ -163,16 +163,6 @@ A repeated combined freeze of a paused VM may reuse a successful command receipt
 - Pausing CPU processes or vCPUs **does not suspend a physical GPU or cancel submitted kernels**. CUDA jobs may stall, time out, or crash during a pause or after resume. Downclocking is not synchronization and is not a proven remedy. Neither CPU-only nor combined mode guarantees CUDA safety.
 - GPU-only leaves CPU execution and CPU heat unchanged. Pause is not power-off. Hardware compatibility and power reduction require testing on your equipment.
 
-## Verification and optional packaging
-
-```bash
-python3 -B -m unittest discover -v
-```
-
-Tests exercise parser, CPU/GPU state and failure handling, plus direct-copy CLI subprocesses against simulated Proxmox, QGA, NVIDIA, sysfs, and cgroup fixtures. No tests operate live guests or GPUs. ShellCheck is not required: no shell scripts are distributed.
-
-`python3 -B build_release.py` optionally builds `lxc-freeze-thaw.tar.gz`. It stages a candidate, verifies extracted members and SHA-256 hashes, and reruns the test suite before replacing the archive. Failed validation leaves the previous archive unchanged. This requires Python with `tarfile` extraction-filter support. The packager and tests are not runtime dependencies.
-
 ## License
 
 MIT, as declared in the original repository.
