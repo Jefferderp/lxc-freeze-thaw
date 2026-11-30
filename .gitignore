@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local configuration and runtime state (never commit these).
+homeassistant-heater-defaults.json
+homeassistant-heater.json
+homeassistant-heater-isrunning
+homeassistant-heater-state.json
+homeassistant-heater.lock
+heater-backup.*/
+
+# Optional generated release artifacts.
+heater-tagged-rewrite.tar.gz
+SHA256SUMS
+verification.json
+release-check-*/

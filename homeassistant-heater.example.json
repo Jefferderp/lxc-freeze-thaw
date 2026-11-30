@@ -1,0 +1,11 @@
+{
+  "tag": "heater",
+  "gpu_only": false,
+  "no_gpu": true,
+  "memory_clock": 405,
+  "graphics_clock": 210,
+  "timeout": 15,
+  "command_timeout": 45,
+  "lock_timeout": 300,
+  "vm_gpu_executables": {}
+}
