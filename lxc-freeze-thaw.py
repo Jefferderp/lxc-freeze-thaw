@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tag-selected Proxmox heater control. Historical filename retained for callers."""
+"""Pause/resume tag-selected Proxmox guests, with optional NVIDIA clock control."""
 import argparse
 import contextlib
 import fcntl
@@ -140,30 +140,20 @@ class Controller:
     def __init__(self, cpu, gpu, settings, directory, rediscover):
         self.cpu, self.gpu, self.settings = cpu, gpu, settings
         self.directory, self.rediscover = directory, rediscover
-        self.state_path = directory / 'homeassistant-heater-state.json'
-        self.marker_path = directory / 'homeassistant-heater-isrunning'
+        self.state_path = directory / 'lxc-freeze-thaw-state.json'
         self.record = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.record.setdefault('receipts', {})
 
     def save(self):
         atomic_write(self.state_path, json.dumps(self.record, indent=2, sort_keys=True) + '\n')
 
-    def execute(self, guests, action, gpu_only=False, no_gpu=False, marker=False):
-        def read_marker():
-            try:
-                return self.marker_path.read_bytes()
-            except FileNotFoundError:
-                return None
-
+    def execute(self, guests, action, gpu_only=False, no_gpu=False):
         self.record.update(status='in_progress', action=action,
                            mode='gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'),
                            targets=[f"{g['kind']}:{g['id']}" for g in guests], errors=[])
         try:
-            previous = read_marker() if marker else None
             self.save()
             self._execute(guests, action, gpu_only, no_gpu)
-            # Persist all workload/receipt status before the marker commit. 'ok'
-            # certifies the workload checks, not atomic completion of both files.
             self.record['status'] = 'ok'
             self.save()
         except Exception as exc:
@@ -173,36 +163,7 @@ class Controller:
                 self.save()
             except Exception as save_exc:
                 detail = f'; status write also failed: {save_exc}'
-            raise ControlError(f'{exc}{detail}; state may be partial; marker not advanced on operation failure') from exc
-        if marker:
-            try:
-                if action == 'thaw':
-                    atomic_write(self.marker_path, b'')
-                else:
-                    self.marker_path.unlink(missing_ok=True)
-                if read_marker() != (b'' if action == 'thaw' else None):
-                    raise ControlError('Marker read-back mismatch')
-            except Exception as exc:
-                # Restoration is only for the marker; completed workload changes
-                # are never rolled back. Error recording below is best effort.
-                try:
-                    if previous is None:
-                        self.marker_path.unlink(missing_ok=True)
-                    else:
-                        atomic_write(self.marker_path, previous)
-                    if read_marker() != previous:
-                        raise ControlError('Restored marker read-back mismatch')
-                    detail = 'previous marker restored'
-                except Exception as restore_exc:
-                    detail = f'marker state unknown; restoration failed: {restore_exc}'
-                message = (f'Marker commit failed: {exc}; {detail}; '
-                           'workload changes are not rolled back')
-                self.record.update(status='error', errors=[message])
-                try:
-                    self.save()
-                except Exception as save_exc:
-                    message += f'; status write also failed: {save_exc}'
-                raise ControlError(message) from exc
+            raise ControlError(f'{exc}{detail}; state may be partial; workload changes are not rolled back') from exc
 
     def receipt_signature(self, guest, state):
         # Boot ID prevents reuse of receipts after a host reboot.
@@ -320,18 +281,13 @@ DEFAULTS = {'tag': 'heater', 'gpu_only': False, 'no_gpu': True, 'memory_clock': 
             'pve_root': '/etc/pve', 'cgroup_root': '/sys/fs/cgroup/lxc', 'node': None}
 
 
-def load_settings(path, required=False):
-    supplied = json.loads(path.read_text()) if path.exists() else {}
-    if required and not path.is_file():
-        raise ControlError(f'Missing configuration file: {path}')
-    if not isinstance(supplied, dict) or set(supplied) - set(DEFAULTS):
-        raise ControlError('Config must be an object using only documented settings')
+def validate_settings(supplied):
     settings = dict(DEFAULTS, **supplied)
     if not isinstance(settings['tag'], str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', settings['tag']):
         raise ControlError('tag must be one nonempty Proxmox tag (no semicolons/spaces)')
     for key in ('gpu_only', 'no_gpu'):
         if type(settings[key]) is not bool:
-            raise ControlError(f'{key} must be a JSON boolean')
+            raise ControlError(f'{key} must be a boolean')
     for key in ('timeout', 'command_timeout', 'lock_timeout'):
         value = settings[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -352,8 +308,8 @@ def load_settings(path, required=False):
 
 @contextlib.contextmanager
 def operation_lock(directory, timeout):
-    # Shared with the previous shell controller/installer; never unlink this file.
-    with open(directory / 'homeassistant-heater.lock', 'a') as stream:
+    # All invocations using this directory share the lock; never unlink it.
+    with open(directory / 'lxc-freeze-thaw.lock', 'a') as stream:
         os.chmod(stream.name, 0o600)
         deadline = time.monotonic() + timeout
         while True:
@@ -362,7 +318,7 @@ def operation_lock(directory, timeout):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ControlError('Heater control is busy (lock timeout)')
+                    raise ControlError('Guest control is busy (lock timeout)')
                 time.sleep(.05)
         try:
             yield
@@ -381,46 +337,57 @@ def checked_runner(timeout):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('action', choices=('freeze','f','off','thaw','t','unfreeze','u','on',
                         'list','detect-gpus','check-frozen','check-thawed'))
     parser.add_argument('guest_id', nargs='?', help='Legacy explicit guest ID; omitted = tag selection')
-    parser.add_argument('--tag', help='Exact tag; default from config or heater')
+    parser.add_argument('--tag', help='Exact tag (default: heater)')
     parser.add_argument('--type', choices=('lxc','qemu'), help='Optional explicit guest type')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--gpu-only', action='store_true', help='Only NVIDIA clocks; never pause/resume CPUs')
     mode.add_argument('-ng','--no-gpu', action='store_true', help='Only CPU pause/resume; no NVIDIA calls')
     mode.add_argument('--gpu', action='store_true', help='Pause/resume CPUs and control NVIDIA clocks (explicit GPU opt-in)')
     parser.add_argument('-g','--gpu-indices', help='Legacy host NVIDIA-SMI indices; explicit LXC ID only (or auto)')
-    parser.add_argument('--config', type=Path, help='JSON settings file; default beside scripts')
-    parser.add_argument('--timeout', type=float, help='Completed CPU transition deadline')
-    parser.add_argument('--dry-run', action='store_true', help='Discover targets/GPUs without changing guest/marker state')
-    parser.add_argument('--heater', action='store_true', help=argparse.SUPPRESS)
+    for key in ('timeout', 'command_timeout', 'lock_timeout'):
+        parser.add_argument('--' + key.replace('_', '-'), type=float, default=DEFAULTS[key],
+                            help=f'{key.replace("_", " ")} in seconds (default: {DEFAULTS[key]:g})')
+    for key in ('memory_clock', 'graphics_clock'):
+        parser.add_argument('--' + key.replace('_', '-'), type=int, default=DEFAULTS[key],
+                            help=f'GPU freeze clock in MHz (default: {DEFAULTS[key]})')
+    parser.add_argument('--vm-gpu-executable', action='append', default=[], metavar='VMID=PATH',
+                        help='Guest NVIDIA-SMI path override; repeat for multiple VMs')
+    parser.add_argument('--node', help='Local Proxmox node name; default: detect from /etc/pve/local')
+    parser.add_argument('--pve-root', default=DEFAULTS['pve_root'], help='Proxmox configuration root')
+    parser.add_argument('--cgroup-root', default=DEFAULTS['cgroup_root'], help='LXC cgroup root')
+    parser.add_argument('--state-dir', type=Path, help='Shared lock/receipt directory; default: beside script')
+    parser.add_argument('--dry-run', action='store_true', help='Discover targets/GPUs without changing guest state')
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code
-    directory = Path(__file__).resolve().parent
+    directory = args.state_dir or Path(__file__).resolve().parent
     try:
-        settings = load_settings(args.config or directory / 'homeassistant-heater-defaults.json', bool(args.config))
-        if args.tag is not None:
-            settings['tag'] = args.tag
-            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', args.tag):
-                raise ControlError('--tag must be one exact Proxmox tag')
-        if args.timeout is not None:
-            if not math.isfinite(args.timeout) or args.timeout <= 0:
-                raise ControlError('--timeout must be finite and positive')
-            settings['timeout'] = args.timeout
+        supplied = {key: getattr(args, key) for key in DEFAULTS
+                    if key not in ('gpu_only', 'no_gpu', 'vm_gpu_executables')}
+        supplied['tag'] = args.tag if args.tag is not None else DEFAULTS['tag']
+        executables = {}
+        for override in args.vm_gpu_executable:
+            vmid, sep, path = override.partition('=')
+            if not sep or vmid in executables:
+                raise ControlError('--vm-gpu-executable requires unique VMID=PATH assignments')
+            executables[vmid] = path
+        supplied['vm_gpu_executables'] = executables
+        settings = validate_settings(supplied)
         if args.guest_id is not None and not re.fullmatch(r'[0-9]+', args.guest_id):
             raise ControlError('Guest ID must contain only ASCII digits')
-        if args.guest_id and (args.tag or args.heater):
-            raise ControlError('Explicit IDs cannot be combined with --tag or heater wrappers')
+        if args.guest_id and args.tag is not None:
+            raise ControlError('Explicit IDs cannot be combined with --tag')
         if args.type and not args.guest_id:
             raise ControlError('--type requires an explicit ID; tag selection includes both guest types')
         if args.gpu_indices and (args.no_gpu or not args.guest_id):
             raise ControlError('-g requires an explicit LXC ID and cannot combine with --no-gpu')
-        gpu_only = args.gpu_only or (settings['gpu_only'] and not (args.gpu or args.no_gpu))
-        no_gpu = args.no_gpu or (settings['no_gpu'] and not (gpu_only or args.gpu or args.gpu_indices))
+        gpu_only = args.gpu_only
+        no_gpu = not (gpu_only or args.gpu or args.gpu_indices)
         # Explicit inventory remains read-only and is not disabled by CPU-only defaults.
         if args.action == 'detect-gpus' and not args.no_gpu:
             no_gpu = False
@@ -458,10 +425,10 @@ def main(argv=None):
                 print(json.dumps({'mode':'gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'), 'targets':summary}, indent=2))
                 return 0
             Controller(cpu, gpu, settings, directory, select).execute(
-                guests, action, gpu_only=gpu_only, no_gpu=no_gpu, marker=args.heater)
+                guests, action, gpu_only=gpu_only, no_gpu=no_gpu)
             print(json.dumps({'status':'ok', 'action':action,
                               'mode':'gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'),
-                              'targets':summary, 'marker_updated':args.heater}))
+                              'targets':summary}))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f'ERR: {exc}', file=sys.stderr)

@@ -82,7 +82,7 @@ class GuestStateTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
-    def test_gpu_only_deduplicates_and_updates_marker_without_cpu_calls(self):
+    def test_gpu_only_deduplicates_without_cpu_calls(self):
         self.assertTrue(hasattr(heater, 'Controller'), 'batch controller missing')
         guests = [{'kind':'lxc', 'id':n, 'name':str(n), 'config':{}} for n in [125,148]]
         events = []
@@ -100,14 +100,11 @@ class EngineTests(unittest.TestCase):
                 events.append('verify')
         with tempfile.TemporaryDirectory() as d:
             ctl = heater.Controller(CPU(), GPU(), {}, Path(d), lambda: guests)
-            ctl.execute(guests, 'thaw', gpu_only=True, marker=True)
-            marker = Path(d) / 'homeassistant-heater-isrunning'
-            self.assertTrue(marker.exists())
-            ctl.execute(guests, 'freeze', gpu_only=True, marker=True)
-            self.assertFalse(marker.exists())
+            ctl.execute(guests, 'thaw', gpu_only=True)
+            ctl.execute(guests, 'freeze', gpu_only=True)
             self.assertEqual(events.count('freeze'), 1)
             self.assertEqual(events.count('thaw'), 1)
-            self.assertEqual(json.loads((Path(d)/'homeassistant-heater-state.json').read_text())['status'], 'ok')
+            self.assertEqual(json.loads((Path(d)/'lxc-freeze-thaw-state.json').read_text())['status'], 'ok')
 
     def test_qemu_gpu_order_receipt_and_resume_before_agent(self):
         self.assertTrue(hasattr(heater, 'Controller'), 'batch controller missing')
@@ -134,36 +131,35 @@ class EngineTests(unittest.TestCase):
                 if state['state'] == 'paused': raise RuntimeError('QGA unavailable while paused')
         with tempfile.TemporaryDirectory() as d:
             ctl = heater.Controller(CPU(), GPU(), {}, Path(d), lambda:[guest])
-            ctl.execute([guest], 'freeze', marker=True)
+            ctl.execute([guest], 'freeze')
             self.assertLess(events.index('gpu:freeze'), events.index('cpu:freeze'))
             ctl = heater.Controller(CPU(), GPU(), {}, Path(d), lambda:[guest])
-            ctl.execute([guest], 'freeze', marker=True)
+            ctl.execute([guest], 'freeze')
             self.assertEqual(events.count('gpu:freeze'),1)
-            ctl.execute([guest], 'thaw', marker=True)
+            ctl.execute([guest], 'thaw')
             self.assertLess(events.index('cpu:thaw'),events.index('gpu:thaw'))
-            self.assertTrue((Path(d)/'homeassistant-heater-isrunning').exists())
-            ctl.execute([guest], 'freeze', marker=True)
+            ctl.execute([guest], 'freeze')
             state['pid'] = 46
-            self.assertRaises(heater.ControlError, ctl.execute, [guest], 'freeze', marker=True)
+            self.assertRaises(heater.ControlError, ctl.execute, [guest], 'freeze')
 
-    def test_selection_change_and_gpu_verification_failure_block_marker(self):
+    def test_selection_change_and_gpu_verification_failure_record_errors(self):
         guest = {'kind':'lxc','id':125,'name':'ct','config':{'tags':'heater'}}
         class GPU:
             def plan(self,g): return [{'key':'host:GPU-test','uuid':'GPU-test','vmid':None}]
             def apply(self,g,a): pass
             def verify(self,g): pass
         with tempfile.TemporaryDirectory() as d:
-            marker = Path(d)/'homeassistant-heater-isrunning'
-            marker.write_text('prior')
             ctl = heater.Controller(None,GPU(),{},Path(d),lambda:[])
-            self.assertRaises(heater.ControlError,ctl.execute,[guest],'freeze',gpu_only=True,marker=True)
-            self.assertEqual(marker.read_text(),'prior')
+            with self.assertRaisesRegex(heater.ControlError, 'selection or guest configuration changed'):
+                ctl.execute([guest], 'freeze', gpu_only=True)
+            self.assertEqual(json.loads(ctl.state_path.read_text())['status'], 'error')
             gpu = GPU()
             def fail(g): raise RuntimeError('GPU disappeared')
             gpu.verify = fail
             ctl = heater.Controller(None,gpu,{},Path(d),lambda:[guest])
-            self.assertRaises(heater.ControlError,ctl.execute,[guest],'freeze',gpu_only=True,marker=True)
-            self.assertEqual(marker.read_text(),'prior')
+            with self.assertRaisesRegex(heater.ControlError, 'GPU disappeared'):
+                ctl.execute([guest], 'freeze', gpu_only=True)
+            self.assertEqual(json.loads(ctl.state_path.read_text())['status'], 'error')
 
     def test_gpu_only_paused_vm_is_not_resumed(self):
         guest = {'kind':'qemu','id':200,'name':'vm','config':{}}
@@ -175,8 +171,7 @@ class EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ctl = heater.Controller(CPU(),GPU(),{},Path(d),lambda:[guest])
             with self.assertRaisesRegex(heater.ControlError,'requires a running VM'):
-                ctl.execute([guest],'thaw',gpu_only=True,marker=True)
-            self.assertFalse((Path(d)/'homeassistant-heater-isrunning').exists())
+                ctl.execute([guest],'thaw',gpu_only=True)
 
     def test_gpu_preflight_failure_happens_before_any_cpu_changes(self):
         guests = [{'kind':'lxc','id':n,'name':'ct','config':{}} for n in [125,148]]
@@ -190,7 +185,7 @@ class EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ctl = heater.Controller(CPU(),GPU(),{},Path(d),lambda:guests)
             with self.assertRaisesRegex(heater.ControlError,'GPU unavailable'):
-                ctl.execute(guests,'freeze',marker=True)
+                ctl.execute(guests,'freeze')
 
     def test_lxc_reset_failure_does_not_thaw_cpu(self):
         guest = {'kind':'lxc','id':125,'name':'ct','config':{}}
@@ -205,8 +200,7 @@ class EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ctl = heater.Controller(CPU(),GPU(),{},Path(d),lambda:[guest])
             with self.assertRaisesRegex(heater.ControlError,'reset failed'):
-                ctl.execute([guest],'thaw',marker=True)
-            self.assertFalse((Path(d)/'homeassistant-heater-isrunning').exists())
+                ctl.execute([guest],'thaw')
 
     def test_cpu_only_freeze_never_certifies_gpu_success(self):
         guest={'kind':'qemu','id':200,'name':'vm','config':{'hostpci0':'01:00.0'}}
@@ -251,7 +245,7 @@ class EngineTests(unittest.TestCase):
             self.assertRaises(heater.ControlError,ctl.execute,guests,'freeze',gpu_only=True)
             self.assertEqual(attempts,['host:GPU-test'])
 
-    def test_failed_operation_keeps_marker_and_writes_error(self):
+    def test_failed_operation_writes_error(self):
         self.assertTrue(hasattr(heater, 'Controller'), 'batch controller missing')
         guests = [{'kind':'lxc', 'id':125, 'name':'ct', 'config':{}}]
         class CPU:
@@ -259,53 +253,44 @@ class EngineTests(unittest.TestCase):
             def change(self, g, action): raise RuntimeError('injected failure')
             def verify(self, g, action): raise RuntimeError('not frozen')
         with tempfile.TemporaryDirectory() as d:
-            marker = Path(d)/'homeassistant-heater-isrunning'
-            marker.write_text('old')
             ctl = heater.Controller(CPU(), None, {}, Path(d), lambda: guests)
-            self.assertRaises(heater.ControlError, ctl.execute, guests, 'freeze', no_gpu=True, marker=True)
-            self.assertEqual(marker.read_text(), 'old')
-            state = json.loads((Path(d)/'homeassistant-heater-state.json').read_text())
+            self.assertRaises(heater.ControlError, ctl.execute, guests, 'freeze', no_gpu=True)
+            state = json.loads((Path(d)/'lxc-freeze-thaw-state.json').read_text())
             self.assertEqual(state['status'], 'error')
             self.assertIn('injected failure', str(state))
 
 
 class CLITests(unittest.TestCase):
-    def test_missing_config_defaults_and_no_gpu_validation(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d)/'defaults.json'
-            settings = heater.load_settings(path)
-            self.assertIs(settings['no_gpu'], True)
-            self.assertIs(settings['gpu_only'], False)
-            for invalid in ('true', 1, None):
-                path.write_text(json.dumps({'no_gpu': invalid}))
-                with self.assertRaisesRegex(heater.ControlError, 'no_gpu must be a JSON boolean'):
-                    heater.load_settings(path)
+    def test_builtin_defaults_and_no_gpu_validation(self):
+        settings = heater.validate_settings({})
+        self.assertIs(settings['no_gpu'], True)
+        self.assertIs(settings['gpu_only'], False)
+        for invalid in ('true', 1, None):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(heater.ControlError, 'no_gpu must be a boolean'):
+                    heater.validate_settings({'no_gpu': invalid})
 
-    def test_legacy_entry_points_tag_discovery_and_gpu_only_flags(self):
+    def test_direct_entry_point_tag_discovery_and_gpu_only_flags(self):
         import subprocess
+        import sys
         directory = Path(__file__).parent
-        for name in ['lxc-freeze-thaw.py','homeassistant-heater-on.sh','homeassistant-heater-off.sh','homeassistant-heater-control.sh']:
-            self.assertTrue((directory/name).is_file(), name + ' missing')
-        for name in ['homeassistant-heater-on.sh', 'homeassistant-heater-off.sh']:
-            result = subprocess.run(['bash',str(directory/name),'--help'],capture_output=True,text=True)
-            self.assertEqual(result.returncode,0,result.stderr)
-            self.assertIn('--gpu-only',result.stdout)
-            self.assertIn('--tag',result.stdout)
+        result = subprocess.run([sys.executable,str(directory/'lxc-freeze-thaw.py'),'--help'],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('--gpu-only',result.stdout)
+        self.assertIn('--tag',result.stdout)
         self.assertTrue(hasattr(heater,'main'), 'CLI main missing')
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p/'lxc').mkdir(); (p/'qemu-server').mkdir()
             (p/'lxc/125.conf').write_text('tags: selected\n')
-            cfg = p/'config.json'
-            cfg.write_text(json.dumps({'pve_root':d,'node':'sammy','tag':'selected'}))
+            options = ['--pve-root', d, '--node', 'sammy', '--state-dir', d]
             import contextlib
             import io
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(heater.main(['list','--config',str(cfg)]),0)
-                self.assertEqual(heater.main(['list','--config',str(cfg),'--tag','no-match']),1)
-                self.assertEqual(heater.main(['list','--config',str(cfg),'--tag','']),1)
-                self.assertEqual(heater.main(['f','125','--config',str(cfg),'--gpu-only','--no-gpu']),2)
-            self.assertFalse((p/'homeassistant-heater-isrunning').exists())
+                self.assertEqual(heater.main(['list',*options,'--tag','selected']),0)
+                self.assertEqual(heater.main(['list',*options,'--tag','no-match']),1)
+                self.assertEqual(heater.main(['list',*options,'--tag','']),1)
+                self.assertEqual(heater.main(['freeze','125',*options,'--gpu-only','--no-gpu']),2)
 
 
 if __name__ == '__main__':

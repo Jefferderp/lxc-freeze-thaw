@@ -2,16 +2,15 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Local configuration and runtime state (never commit these).
-homeassistant-heater-defaults.json
-homeassistant-heater.json
-homeassistant-heater-isrunning
-homeassistant-heater-state.json
-homeassistant-heater.lock
-heater-backup.*/
+# Runtime state (never commit these).
+lxc-freeze-thaw-state.json
+lxc-freeze-thaw.lock
+
+# Keep private automation files out of the public distribution.
+homeassistant-heater*
 
 # Optional generated release artifacts.
-heater-tagged-rewrite.tar.gz
+lxc-freeze-thaw.tar.gz
 SHA256SUMS
 verification.json
 release-check-*/

@@ -1,4 +1,4 @@
-"""Exercise real wrapper/CLI processes against simulated Proxmox and cgroup files."""
+"""Exercise standalone CLI processes against simulated Proxmox and cgroup files."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 
 HERE = Path(__file__).parent
@@ -31,8 +30,9 @@ class IntegrationTests(unittest.TestCase):
         self.vm = self.root/'vm.json'
         self.vm.write_text(json.dumps({'status':'running','qmpstatus':'running','pid':12345}))
         self.log = self.root/'commands.jsonl'
-        self.config = {'node':'sammy','pve_root':str(self.pve),'cgroup_root':str(self.cg),
-                       'timeout':.5,'command_timeout':2,'lock_timeout':.2}
+        self.options = ['--node', 'sammy', '--pve-root', str(self.pve),
+                        '--cgroup-root', str(self.cg), '--timeout', '.5',
+                        '--command-timeout', '2', '--lock-timeout', '.2']
         fake = '''#!PYTHON
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['FIXTURE_ROOT'])
@@ -70,62 +70,35 @@ else:
         thread.start()
         self.addCleanup(lambda:(self.stop.set(),thread.join()))
 
-    def install(self):
-        self.assertTrue((HERE/'install.sh').exists(), 'installer missing')
-        result = subprocess.run(['bash',str(HERE/'install.sh'),str(self.dest)],capture_output=True,text=True,env=self.env)
-        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        (self.dest/'homeassistant-heater-defaults.json').write_text(json.dumps(self.config))
-        return result
-
-    def test_defaults_install_migrates_legacy_and_preserves_existing(self):
+    def copy_runtime(self):
         self.dest.mkdir()
-        legacy = self.dest/'homeassistant-heater.json'
-        defaults = self.dest/'homeassistant-heater-defaults.json'
-        original = '{"tag": "custom", "gpu_only": true}\n'
-        legacy.write_text(original)
-        def run_install():
-            result = subprocess.run(['bash', str(HERE/'install.sh'), str(self.dest)],
-                                    capture_output=True, text=True, env=self.env)
-            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
-        run_install()
-        self.assertEqual(defaults.read_text(), original)
-        self.assertEqual(legacy.read_text(), original)
-        defaults.write_text('{"tag": "new-tag"}\n')
-        run_install()
-        self.assertEqual(defaults.read_text(), '{"tag": "new-tag"}\n')
-        self.assertFalse(self.log.exists())
+        for name in ('lxc-freeze-thaw.py', 'heater_gpu.py'):
+            shutil.copy2(HERE/name, self.dest/name)
 
-    def invoke(self, name, *args, expected=0):
-        result = subprocess.run([str(self.dest/name),*args],capture_output=True,text=True,env=self.env,timeout=10)
+    def invoke(self, action, *args, expected=0):
+        # Execute the script's shebang so the test-only GPU launcher can inject
+        # device fixtures without modifying either copied runtime file.
+        result = subprocess.run([str(self.dest/'lxc-freeze-thaw.py'), action, *args, *self.options],
+                                capture_output=True,text=True,env=self.env,timeout=10)
         self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
         return result
 
-    def test_installed_wrappers_full_cycle_idempotence_and_backups(self):
-        self.dest.mkdir()
-        for name in ['lxc-freeze-thaw.py','homeassistant-heater-on.sh','homeassistant-heater-off.sh']:
-            (self.dest/name).write_text('original '+name)
-        marker = self.dest/'homeassistant-heater-isrunning'
-        marker.write_text('existing marker')
-        result = self.install()
-        self.assertEqual(marker.read_text(),'existing marker')
-        backup = next(self.dest.glob('heater-backup.*'))
-        self.assertEqual((backup/'homeassistant-heater-on.sh').read_text(),'original homeassistant-heater-on.sh')
-        self.assertFalse(self.log.exists(),result.stdout)
+    def test_direct_cli_full_cpu_cycle_and_idempotence(self):
+        self.copy_runtime()
+        self.assertFalse(self.log.exists())
         for _ in range(2):
-            self.invoke('homeassistant-heater-off.sh','--no-gpu')
+            self.invoke('freeze','--no-gpu')
             self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'1')
             self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'paused')
-            self.assertFalse(marker.exists())
         for _ in range(2):
-            self.invoke('homeassistant-heater-on.sh','--no-gpu')
+            self.invoke('thaw','--no-gpu')
             self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
             self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'running')
-            self.assertTrue(marker.exists())
         commands = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual(commands.count(['qm','suspend','200','--todisk','0']),1)
         self.assertEqual(commands.count(['qm','resume','200']),1)
         self.assertFalse(any(c[0]=='nvidia-smi' for c in commands))
-        self.assertEqual(json.loads((self.dest/'homeassistant-heater-state.json').read_text())['status'],'ok')
+        self.assertEqual(json.loads((self.dest/'lxc-freeze-thaw-state.json').read_text())['status'],'ok')
 
     def enable_fake_gpus(self, include_vm=True):
         dev = self.root/'dev'; dev.mkdir()
@@ -143,7 +116,7 @@ else:
         (self.root/'host.xml').write_text(host_xml)
         (self.root/'guest.xml').write_text(guest_xml)
         # Test-only Python launcher injects filesystem fixtures into the real GPU
-        # backend. Production sources and installed configuration are unchanged.
+        # backend. Both copied runtime files remain unchanged.
         launcher = '''#!PYTHON
 import os,pathlib,runpy,sys
 if sys.argv[1].startswith('-'):
@@ -176,56 +149,35 @@ else:
             (self.root/'bin'/name).write_text(fake)
 
     def test_default_mode_pauses_guests_without_any_gpu_commands(self):
-        self.install()
+        self.copy_runtime()
         self.enable_fake_gpus()
-        for configured in (False, True):
-            with self.subTest(shipped_json=configured):
-                settings = dict(self.config)
-                if configured:
-                    shipped = json.loads((HERE/'homeassistant-heater.example.json').read_text())
-                    self.assertIs(shipped.get('no_gpu'), True)
-                    settings = dict(shipped, **settings)
-                (self.dest/'homeassistant-heater-defaults.json').write_text(json.dumps(settings))
-                self.log.write_text('')
-                result = self.invoke('homeassistant-heater-off.sh', '--dry-run')
-                self.assertEqual(json.loads(result.stdout)['mode'], 'cpu-only')
-                for name, frozen, vm_state in [('homeassistant-heater-off.sh', '1', 'paused'),
-                                                ('homeassistant-heater-on.sh', '0', 'running')]:
-                    result = self.invoke(name)
-                    self.assertEqual(json.loads(result.stdout)['mode'], 'cpu-only')
-                    self.assertEqual((self.cg/'125/cgroup.freeze').read_text(), frozen)
-                    self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'], vm_state)
-                # Direct Python entry point must use the same default.
-                for action in ('freeze', 'thaw'):
-                    result = self.invoke('lxc-freeze-thaw.py', action)
-                    self.assertEqual(json.loads(result.stdout)['mode'], 'cpu-only')
-                calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-                self.assertFalse(any(c[0] == 'nvidia-smi' or c[:2] == ['qm', 'guest'] for c in calls))
+        result = self.invoke('freeze', '--dry-run')
+        self.assertEqual(json.loads(result.stdout)['mode'], 'cpu-only')
+        for action, frozen, vm_state in [('freeze', '1', 'paused'), ('thaw', '0', 'running')]:
+            result = self.invoke(action)
+            self.assertEqual(json.loads(result.stdout)['mode'], 'cpu-only')
+            self.assertEqual((self.cg/'125/cgroup.freeze').read_text(), frozen)
+            self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'], vm_state)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertFalse(any(c[0] == 'nvidia-smi' or c[:2] == ['qm', 'guest'] for c in calls))
 
-    def test_gpu_mode_overrides_and_explicit_inventory(self):
-        self.install()
+    def test_gpu_mode_options_and_explicit_inventory(self):
+        self.copy_runtime()
         self.enable_fake_gpus()
-        defaults = self.dest/'homeassistant-heater-defaults.json'
-        for settings, flags, expected in [
-            ({'no_gpu': True}, [], 'cpu-only'),
-            ({'no_gpu': True}, ['--gpu'], 'gpu'),
-            ({'no_gpu': True}, ['--gpu-only'], 'gpu-only'),
-            ({'no_gpu': False}, [], 'gpu'),
-            ({'gpu_only': True, 'no_gpu': True}, [], 'gpu-only'),
-            ({'gpu_only': True}, ['--gpu'], 'gpu'),
-            ({'gpu_only': True}, ['--no-gpu'], 'cpu-only'),
-            ({'no_gpu': False}, ['--no-gpu'], 'cpu-only'),
+        for flags, expected in [
+            ([], 'cpu-only'),
+            (['--gpu'], 'gpu'),
+            (['--gpu-only'], 'gpu-only'),
+            (['--no-gpu'], 'cpu-only'),
         ]:
-            with self.subTest(settings=settings, flags=flags):
-                defaults.write_text(json.dumps(dict(self.config, **settings)))
-                result = self.invoke('homeassistant-heater-off.sh', '--dry-run', *flags)
+            with self.subTest(flags=flags):
+                result = self.invoke('freeze', '--dry-run', *flags)
                 data = json.loads(result.stdout)
                 self.assertEqual(data['mode'], expected)
                 self.assertEqual(any(g['gpus'] for g in data['targets']), expected != 'cpu-only')
-        defaults.write_text(json.dumps(self.config))
-        data = json.loads(self.invoke('lxc-freeze-thaw.py', 'detect-gpus').stdout)
+        data = json.loads(self.invoke('detect-gpus').stdout)
         self.assertTrue(all(g['gpus'] for g in data['targets']))
-        data = json.loads(self.invoke('lxc-freeze-thaw.py', 'freeze', '125', '-g', 'auto', '--dry-run').stdout)
+        data = json.loads(self.invoke('freeze', '125', '-g', 'auto', '--dry-run').stdout)
         self.assertEqual(data['mode'], 'gpu')
         self.assertTrue(data['targets'][0]['gpus'])
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -233,22 +185,22 @@ else:
         self.assertEqual((self.cg/'125/cgroup.freeze').read_text(), '0')
 
     def test_gpu_flag_and_index_selector_are_distinct(self):
-        self.install()
+        self.copy_runtime()
         self.enable_fake_gpus()
-        help_text = self.invoke('lxc-freeze-thaw.py', '--help').stdout
+        help_text = self.invoke('--help').stdout
         self.assertIn('--gpu-indices', help_text)
         self.assertNotIn('--full', help_text)
         for selector in ('-g', '--gpu-indices'):
             for value in ('auto', '0'):
                 with self.subTest(selector=selector, value=value):
-                    result = self.invoke('lxc-freeze-thaw.py', 'freeze', '125',
+                    result = self.invoke('freeze', '125',
                                          selector, value, '--dry-run')
                     data = json.loads(result.stdout)
                     self.assertEqual(data['mode'], 'gpu')
                     self.assertTrue(data['targets'][0]['gpus'])
-        for flags in [('--gpu', '--gpu-only'), ('--gpu', '--no-gpu'),
+        for flags in [('--gpu', '--gpu-only'), ('--gpu', '--no-gpu'), ('--gpu-only', '--no-gpu'),
                       ('--full',), ('--gpu-indices', '0')]:
-            self.invoke('homeassistant-heater-off.sh', *flags,
+            self.invoke('freeze', *flags,
                         expected=1 if flags[0] == '--gpu-indices' else 2)
         self.assertEqual((self.cg/'125/cgroup.freeze').read_text(), '0')
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -256,18 +208,18 @@ else:
                              '-lgc' in c or '-rgc' in c for c in calls))
 
     def test_real_gpu_backend_gpu_and_gpu_only_cycles(self):
-        self.install()
+        self.copy_runtime()
         self.enable_fake_gpus()
-        marker = self.dest/'homeassistant-heater-isrunning'
-        self.invoke('homeassistant-heater-off.sh', '--gpu')
+        self.invoke('freeze', '--gpu')
         self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'paused')
         self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'1')
-        self.invoke('homeassistant-heater-off.sh', '--gpu')
-        result = self.invoke('homeassistant-heater-on.sh', '--gpu')
+        self.invoke('freeze', '--gpu')
+        result = self.invoke('thaw', '--gpu')
         self.assertEqual(json.loads(result.stdout)['mode'], 'gpu')
-        state = json.loads((self.dest/'homeassistant-heater-state.json').read_text())
+        state = json.loads((self.dest/'lxc-freeze-thaw-state.json').read_text())
         self.assertEqual(state['mode'], 'gpu')
-        self.assertTrue(marker.exists())
+        self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
+        self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'running')
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         pause = calls.index(['qm','suspend','200','--todisk','0'])
         resume = calls.index(['qm','resume','200'])
@@ -277,52 +229,62 @@ else:
         self.assertLess(locks[0],pause)
         self.assertGreater(resets[0],resume)
         self.log.write_text('')
-        for name in ['homeassistant-heater-off.sh','homeassistant-heater-on.sh']:
-            self.invoke(name,'--gpu-only')
+        for action in ('freeze', 'thaw'):
+            self.invoke(action,'--gpu-only')
             self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
             self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'running')
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertFalse(any(c[:2] in (['qm','resume'],['qm','suspend']) for c in calls))
         self.assertTrue(any('-lgc' in c for c in calls))
         self.assertTrue(any('-rgc' in c for c in calls))
-        self.config['gpu_only'] = True
-        (self.dest/'homeassistant-heater-defaults.json').write_text(json.dumps(self.config))
-        self.invoke('homeassistant-heater-off.sh')
-        self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
-        self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'],'running')
-        self.assertFalse(marker.exists())
+
+    def test_gpu_clock_and_guest_executable_options_reach_backend(self):
+        self.copy_runtime()
+        self.enable_fake_gpus()
+        result = self.invoke('freeze', '--gpu-only', '--memory-clock', '810',
+                             '--graphics-clock', '420',
+                             '--vm-gpu-executable', '200=/custom/nvidia-smi')
+        self.assertEqual(json.loads(result.stdout)['mode'], 'gpu-only')
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        for flag, clock in (('-lmc', '810'), ('-lgc', '420,420')):
+            self.assertIn(['nvidia-smi', '-i', 'GPU-host', '--error-on-warning', flag, clock], calls)
+            guest_calls = [c for c in calls if c[:4] == ['qm', 'guest', 'exec', '200'] and flag in c]
+            self.assertEqual(len(guest_calls), 1)
+            command = guest_calls[0][guest_calls[0].index('--') + 1:]
+            self.assertEqual(command, ['/custom/nvidia-smi', '-i', 'GPU-guest',
+                                       '--error-on-warning', flag, clock])
+        self.assertFalse(any(c[:2] in (['qm', 'resume'], ['qm', 'suspend']) for c in calls))
+        self.assertEqual((self.cg/'125/cgroup.freeze').read_text(), '0')
+        self.assertEqual(json.loads(self.vm.read_text())['qmpstatus'], 'running')
 
     def test_monitor_error_exit_zero_prevents_cli_success_and_mutation(self):
-        self.install()
-        marker = self.dest / 'homeassistant-heater-isrunning'
-        marker.write_text('prior')
+        self.copy_runtime()
         state = json.loads(self.vm.read_text())
         state['monitor_reply'] = 'ERROR: monitor connection failed'
         # status/current still claims running, as Proxmox's fallback can do.
         self.vm.write_text(json.dumps(state))
-        result = self.invoke('homeassistant-heater-off.sh', '--no-gpu', expected=1)
+        result = self.invoke('freeze', '--no-gpu', expected=1)
         self.assertIn('ERROR: monitor connection failed', result.stderr)
-        self.assertEqual(marker.read_text(), 'prior')
         self.assertEqual((self.cg / '125/cgroup.freeze').read_text(), '0')
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertFalse(any(c[0] in ('qm', 'nvidia-smi') for c in calls))
 
-    def test_zero_targets_stopped_vm_and_lock_failure_leave_marker(self):
-        self.install()
-        marker = self.dest/'homeassistant-heater-isrunning'
-        marker.write_text('original')
-        self.invoke('homeassistant-heater-off.sh','--no-gpu','--tag','missing',expected=1)
-        self.assertEqual(marker.read_text(),'original')
+    def test_zero_targets_stopped_vm_and_lock_failure_prevent_mutation(self):
+        self.copy_runtime()
+        self.invoke('freeze','--no-gpu','--tag','missing',expected=1)
+        self.assertFalse(self.log.exists())
         self.vm.write_text(json.dumps({'status':'stopped','qmpstatus':'stopped'}))
-        self.invoke('homeassistant-heater-off.sh','--no-gpu',expected=1)
+        self.invoke('freeze','--no-gpu',expected=1)
         self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
-        self.assertEqual(marker.read_text(),'original')
+        before = self.log.read_text()
+        self.assertFalse(any(json.loads(line)[0] == 'qm' for line in before.splitlines()))
         import fcntl
-        with (self.dest/'homeassistant-heater.lock').open('a') as stream:
+        with (self.dest/'lxc-freeze-thaw.lock').open('a') as stream:
             fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            result = self.invoke('homeassistant-heater-off.sh','--no-gpu',expected=1)
+            result = self.invoke('freeze','--no-gpu',expected=1)
             self.assertIn('busy',result.stderr)
-        self.assertEqual(marker.read_text(),'original')
+        self.assertEqual(self.log.read_text(), before)
+        self.assertEqual((self.cg/'125/cgroup.freeze').read_text(),'0')
 
 
 if __name__=='__main__':

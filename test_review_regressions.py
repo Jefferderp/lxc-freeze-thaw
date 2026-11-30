@@ -168,113 +168,44 @@ class ReviewRegressions(unittest.TestCase):
                     with self.subTest(populated=populated, value=value), self.assertRaises(heater.ControlError):
                         cpu.state({'kind': 'lxc', 'id': 125})
 
-    def test_status_commit_failure_does_not_advance_marker(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            guest = {'kind': 'lxc', 'id': 125, 'config': {}}
-            ctl = heater.Controller(None, None, {}, root, lambda: [guest])
-            save = ctl.save
-            calls = []
-            def failing_save():
-                calls.append(True)
-                if len(calls) == 2:
-                    raise OSError('injected disk-full at status commit')
-                save()
-            with patch.object(ctl, '_execute'), patch.object(ctl, 'save', failing_save):
-                with self.assertRaises(heater.ControlError):
-                    ctl.execute([guest], 'thaw', no_gpu=True, marker=True)
-            self.assertFalse(ctl.marker_path.exists())
-
-    def test_no_status_write_after_marker_mutation(self):
-        for action in ('thaw', 'freeze'):
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as temp:
-                ctl = heater.Controller(None, None, {}, Path(temp), lambda: [])
-                if action == 'freeze':
-                    ctl.marker_path.write_text('old')
-                save = ctl.save
-                def guarded_save():
-                    self.assertEqual(ctl.marker_path.exists(), action == 'freeze',
-                                     'status write happened after marker commit')
-                    save()
-                with patch.object(ctl, '_execute'), patch.object(ctl, 'save', guarded_save):
-                    ctl.execute([], action, marker=True)
-                self.assertEqual(ctl.marker_path.exists(), action == 'thaw')
-
-    def test_marker_write_failure_restores_previous_bytes(self):
-        for previous in (None, b'old\xff'):
-            with self.subTest(previous=previous), tempfile.TemporaryDirectory() as temp:
-                ctl = heater.Controller(None, None, {}, Path(temp), lambda: [])
-                if previous is not None:
-                    ctl.marker_path.write_bytes(previous)
-                write = heater.atomic_write
-                attempts = []
-                def failing_write(path, text):
-                    write(path, text)
-                    if path == ctl.marker_path:
-                        attempts.append(True)
-                        if len(attempts) == 1:
-                            raise OSError('injected failure after marker replace')
-                with patch.object(ctl, '_execute'), patch.object(heater, 'atomic_write', failing_write):
-                    with self.assertRaisesRegex(heater.ControlError, 'previous marker restored'):
-                        ctl.execute([], 'thaw', marker=True)
-                self.assertEqual(ctl.marker_path.read_bytes() if ctl.marker_path.exists() else None,
-                                 previous)
-
-    def test_marker_failure_records_error_without_masking_failed_error_save(self):
+    def test_status_commit_failure_records_error(self):
         for fail_error_save in (False, True):
             with self.subTest(fail_error_save=fail_error_save), tempfile.TemporaryDirectory() as temp:
-                ctl = heater.Controller(None, None, {}, Path(temp), lambda: [])
-                write = heater.atomic_write
+                guest = {'kind': 'lxc', 'id': 125, 'config': {}}
+                ctl = heater.Controller(None, None, {}, Path(temp), lambda: [guest])
                 save = ctl.save
-                def failing_write(path, text):
-                    if path == ctl.marker_path:
-                        raise OSError('marker unavailable')
-                    write(path, text)
-                def maybe_failing_save():
+                statuses = []
+                def failing_save():
+                    statuses.append(ctl.record['status'])
+                    if ctl.record['status'] == 'ok':
+                        raise OSError('injected disk-full at status commit')
                     if fail_error_save and ctl.record['status'] == 'error':
                         raise OSError('error journal unavailable')
                     save()
-                with patch.object(ctl, '_execute'), patch.object(heater, 'atomic_write', failing_write), \
-                        patch.object(ctl, 'save', maybe_failing_save):
-                    with self.assertRaisesRegex(heater.ControlError, 'Marker commit failed: marker unavailable') as raised:
-                        ctl.execute([], 'thaw', marker=True)
+                with patch.object(ctl, '_execute') as execute, patch.object(ctl, 'save', failing_save):
+                    with self.assertRaisesRegex(heater.ControlError, 'injected disk-full at status commit') as raised:
+                        ctl.execute([guest], 'thaw', no_gpu=True)
+                execute.assert_called_once_with([guest], 'thaw', False, True)
+                self.assertEqual(statuses, ['in_progress', 'ok', 'error'])
                 self.assertEqual(ctl.record['status'], 'error')
+                persisted = json.loads(ctl.state_path.read_text())
                 if fail_error_save:
                     self.assertIn('error journal unavailable', str(raised.exception))
+                    self.assertEqual(persisted['status'], 'in_progress')
                 else:
-                    self.assertEqual(json.loads(ctl.state_path.read_text())['status'], 'error')
-                self.assertFalse(ctl.marker_path.exists())
+                    self.assertEqual(persisted['status'], 'error')
+                    self.assertIn('injected disk-full at status commit', persisted['errors'][0])
 
-    def test_marker_readback_failure_restores_removed_marker(self):
+    def test_initial_status_write_failure_prevents_workload_mutation(self):
         with tempfile.TemporaryDirectory() as temp:
             ctl = heater.Controller(None, None, {}, Path(temp), lambda: [])
-            ctl.marker_path.write_bytes(b'old\xff')
-            read = Path.read_bytes
-            calls = []
-            def failing_read(path):
-                if path == ctl.marker_path:
-                    calls.append(True)
-                    if len(calls) == 2:
-                        raise PermissionError('injected marker readback failure')
-                return read(path)
-            with patch.object(ctl, '_execute'), patch.object(Path, 'read_bytes', failing_read):
-                with self.assertRaisesRegex(heater.ControlError, 'previous marker restored'):
-                    ctl.execute([], 'freeze', marker=True)
-            self.assertEqual(ctl.marker_path.read_bytes(), b'old\xff')
-
-    def test_marker_restore_failure_reports_unknown_not_preserved(self):
-        with tempfile.TemporaryDirectory() as temp:
-            ctl = heater.Controller(None, None, {}, Path(temp), lambda: [])
-            write = heater.atomic_write
-            def failing_write(path, text):
-                write(path, text)
-                if path == ctl.marker_path:
-                    raise OSError('injected marker failure')
-            with patch.object(ctl, '_execute'), patch.object(heater, 'atomic_write', failing_write), \
-                    patch.object(Path, 'unlink', side_effect=OSError('injected restore failure')):
-                with self.assertRaisesRegex(heater.ControlError, 'marker state unknown.*restore failure'):
-                    ctl.execute([], 'thaw', marker=True)
-            self.assertTrue(ctl.marker_path.exists())
+            with patch.object(ctl, '_execute') as execute, \
+                    patch.object(ctl, 'save', side_effect=OSError('journal unavailable')):
+                with self.assertRaisesRegex(heater.ControlError, 'journal unavailable.*status write also failed'):
+                    ctl.execute([], 'freeze', no_gpu=True)
+            execute.assert_not_called()
+            self.assertEqual(ctl.record['status'], 'error')
+            self.assertFalse(ctl.state_path.exists())
 
     def test_disk_full_error_reporting_does_not_mask_original_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -289,8 +220,9 @@ class ReviewRegressions(unittest.TestCase):
             with patch.object(ctl, '_execute', side_effect=RuntimeError('workload failure')), \
                     patch.object(ctl, 'save', failing_save):
                 with self.assertRaisesRegex(heater.ControlError, 'workload failure.*status.*disk full'):
-                    ctl.execute([], 'thaw', marker=True)
-            self.assertFalse(ctl.marker_path.exists())
+                    ctl.execute([], 'thaw', no_gpu=True)
+            self.assertEqual(ctl.record['status'], 'error')
+            self.assertEqual(json.loads(ctl.state_path.read_text())['status'], 'in_progress')
 
     def test_ordinary_data_mount_does_not_trigger_gpu_directory_scan(self):
         with tempfile.TemporaryDirectory() as temp:
