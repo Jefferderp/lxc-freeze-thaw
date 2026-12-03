@@ -67,10 +67,10 @@ lxc-freeze-thaw.py ACTION [GUEST_ID] [OPTIONS]
 | `thaw`, `t`, `unfreeze`, `u`, `on` | Resume selected guests and/or reset GPU clock locks |
 | `list` | List matching local guests without GPU discovery |
 | `detect-gpus` | Read-only GPU discovery; opt-in is implicit unless `--no-gpu` is given |
-| `check-frozen` | Verify completed CPU pause/freeze for all targets |
-| `check-thawed` | Verify completed CPU resume/thaw for all targets |
+| `check-frozen` | Verify completed CPU pause/freeze for non-stopped targets |
+| `check-thawed` | Verify completed CPU resume/thaw for non-stopped targets |
 
-`check-frozen` and `check-thawed` always inspect CPU state, not GPU clock settings. `--dry-run` on a freeze/thaw action lists targets and GPU plans without changing guest state or writing diagnostic status. Read-only operations can create/acquire the lock file. A dry-run is not a completed transition or a guarantee that a later mutation will succeed.
+`check-frozen` and `check-thawed` always inspect CPU state, not GPU clock settings. `--dry-run` on a freeze/thaw action reads live state and lists targets, stopped skips, and GPU plans without changing guest state or writing diagnostic status. Read-only operations can create/acquire the lock file. A dry-run is not a completed transition or a guarantee that a later mutation will succeed.
 
 ### Selection and modes
 
@@ -115,7 +115,11 @@ Example Windows guest executable override (verify the actual path in your VM):
 
 - Each call reads active configurations from node-local `/etc/pve/lxc` and `/etc/pve/qemu-server`. Snapshot and pending sections are ignored. Tag matching is exact, not substring-based. Templates are excluded; no targets is an error.
 - Final selection and configuration fingerprints are rechecked before reporting success. **Thaw guests before removing their tag or migrating them.** Untagged guests are no longer selected; use an explicit ID for manual recovery.
-- CPU modes require already-running or paused guests. Stopped guests and Proxmox-locked guests cause preflight failure. The script never boots, shuts down, resets, migrates, or suspends a VM to disk.
+- Confirmed **stopped guests are skipped**, for both tag and explicit-ID selection, in CPU-only, combined GPU, and GPU-only modes. The script never boots, shuts down, resets, migrates, or suspends a VM to disk. Proxmox-locked guests still cause preflight failure.
+- A missing or empty LXC cgroup is **not** assumed stopped: the local Proxmox `status/current` API must explicitly confirm `stopped`, and any remaining cgroup must not contradict it. Stopped VMs are confirmed through the same API without querying an unavailable monitor. Failed commands, malformed/unknown statuses, contradictory state, and permission errors remain errors—not skips.
+- Success JSON keeps every selected guest in `targets` and identifies excluded guests in `skipped`, with `kind`, `id`, `name`, and `reason: "stopped"`. Dry runs and `detect-gpus` also include each target's live `state`; `check-frozen`/`check-thawed` skip stopped targets explicitly rather than claiming they are paused/running.
+- An entirely stopped selection succeeds as a **no-op**, including GPU-only mode; a selection matching no guests remains an error. No GPU discovery or clock commands are issued on behalf of skipped guests. A GPU shared with an active selected guest can still be affected by that guest's GPU operation.
+- Before mutations, all targets are classified. Skipped guests are checked again before success; a detected start during the operation is an error. Active guests that stop mid-operation are errors, not silently converted into skips. External changes after a check remain possible; coordinate other controllers.
 - LXC freeze/thaw checks both `cgroup.freeze` and completed `frozen` in `cgroup.events`, requiring `populated 1`. Requested freeze alone is not accepted as completion.
 - QEMU pause uses `qm suspend ID --todisk 0`; resume uses `qm resume ID`. State is checked using process/PID data and the authoritative monitor response to `info status`. The potentially fallback-derived `qmpstatus` field alone is not trusted. Monitor errors, even with exit code zero, and unexpected states fail closed.
 - Repeating the same completed CPU action is safe. Proxmox may use QEMU Guest Agent for time synchronization on resume if configured, even in CPU-only mode; the script does not issue GPU-related QGA calls in that mode.
@@ -136,7 +140,7 @@ Discovery supports `hostpciN`, multi-function PCI slots, semicolon device lists,
 
 Host-visible GPUs are controlled by UUID on the host. VFIO-owned GPUs generally cannot be controlled by host `nvidia-smi`; the script uses `qm guest exec` through QEMU Guest Agent inside the VM. QGA must be enabled, installed, running, and permitted to execute commands. The guest needs working NVIDIA tools and permission to set clocks. Guest and host PCI addresses are not assumed equal; the guest physical-GPU count must match configured NVIDIA assignments.
 
-GPU-only mode rejects paused/stopped VMs instead of temporarily resuming them. For LXCs, GPU-only can operate host-visible GPUs without a live cgroup, including frozen/stopped containers. It fails if the entire selection has no supported NVIDIA GPUs.
+GPU-only mode skips confirmed-stopped LXCs and VMs and rejects paused VMs instead of temporarily resuming them. For LXCs, it can operate host-visible GPUs of running or frozen containers, reading CPU state without changing it. If any non-stopped guests remain but none have supported NVIDIA GPUs, GPU-only fails; an all-stopped selection is a successful no-op.
 
 ### Ordering and verification
 
@@ -158,7 +162,7 @@ A repeated combined freeze of a paused VM may reuse a successful command receipt
 - Exit code `0` means the requested operation completed; `1` means an operational/validation failure; `2` means a command-line parsing error. Success output is JSON; errors go to stderr.
 - Reachable targets are preflighted before mutation. Paused-VM GPU discovery during thaw must wait for resume. After execution starts, failures are collected while remaining targets are attempted. **Partial changes are not rolled back.** Handle nonzero status and inspect/retry deliberately.
 - `lxc-freeze-thaw.lock` serializes invocations sharing the state directory. Never delete an active lock file. Separate state directories or old script versions do not share that lock; avoid simultaneous controllers.
-- `lxc-freeze-thaw-state.json` is generated diagnostic state and paused-VM GPU receipts, **not configuration**. It records `in_progress`, `ok`, or `error`, mode, targets, and errors. State persistence failures return an error; secondary error-write failures do not hide the original failure. Parsing/discovery/lock failures may leave an older record. Power loss or SIGKILL may leave incomplete state. Always treat exit status and live guest checks as authoritative, not an old state file.
+- `lxc-freeze-thaw-state.json` is generated diagnostic state and paused-VM GPU receipts, **not configuration**. It records `in_progress`, `ok`, or `error`, mode, targets, stopped skips, and errors. Old GPU receipts for stopped guests are discarded. State persistence failures return an error; secondary error-write failures do not hide the original failure. Parsing/discovery/lock failures may leave an older record. Power loss or SIGKILL may leave incomplete state. Always treat exit status and live guest checks as authoritative, not an old state file.
 - Coordinate with Proxmox HA, backups, migration, and other controllers; the script does not bypass locks or coordinate with external managers. Frozen LXCs can stall backups.
 - Pausing CPU processes or vCPUs **does not suspend a physical GPU or cancel submitted kernels**. CUDA jobs may stall, time out, or crash during a pause or after resume. Downclocking is not synchronization and is not a proven remedy. Neither CPU-only nor combined mode guarantees CUDA safety.
 - GPU-only leaves CPU execution and CPU heat unchanged. Pause is not power-off. Hardware compatibility and power reduction require testing on your equipment.

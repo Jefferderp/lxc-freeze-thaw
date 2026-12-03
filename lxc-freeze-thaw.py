@@ -38,6 +38,10 @@ def qemu_state(runner, node, vmid):
     try:
         process = json.loads(runner(['pvesh', 'get',
             f'/nodes/{node}/qemu/{vmid}/status/current', '--output-format', 'json']))
+        if isinstance(process, dict) and process.get('status') == 'stopped':
+            if process.get('pid') not in (None, 0) or process.get('qmpstatus') not in (None, 'stopped'):
+                raise GPUError(f'VM {vmid}: contradictory stopped process status: {process!r}')
+            return {'state': 'stopped', 'pid': None}
         if not isinstance(process, dict) or process.get('status') != 'running':
             raise GPUError(f'VM {vmid}: process not confirmed running; never auto-starting')
         reply = json.loads(runner(['pvesh', 'create', f'/nodes/{node}/qemu/{vmid}/monitor',
@@ -380,10 +384,15 @@ class GuestControl:
     def state(self, guest):
         if guest['kind'] == 'lxc':
             base = self.cgroups / str(guest['id'])
-            request = (base / 'cgroup.freeze').read_text().strip()
-            events = dict(line.split() for line in (base / 'cgroup.events').read_text().splitlines())
+            try:
+                request = (base / 'cgroup.freeze').read_text().strip()
+                events = dict(line.split() for line in (base / 'cgroup.events').read_text().splitlines())
+            except FileNotFoundError:
+                return self.stopped_lxc(guest)
+            if events.get('populated') == '0':
+                return self.stopped_lxc(guest)
             if events.get('populated') != '1':
-                raise ControlError(f"LXC {guest['id']}: cgroup not confirmed populated; guest may be stopped")
+                raise ControlError(f"LXC {guest['id']}: cgroup not confirmed populated")
             completed = events.get('frozen')
             if request not in ('0', '1') or completed not in ('0', '1'):
                 raise ControlError(f"LXC {guest['id']}: invalid cgroup state")
@@ -394,11 +403,31 @@ class GuestControl:
         except GPUError as exc:
             raise ControlError(str(exc)) from exc
 
+    def stopped_lxc(self, guest):
+        # Missing/empty cgroups alone may mean a wrong path or teardown race.
+        try:
+            status = json.loads(self.run(['pvesh', 'get',
+                f"/nodes/{self.node}/lxc/{guest['id']}/status/current", '--output-format', 'json']))
+        except (ValueError, TypeError) as exc:
+            raise ControlError(f"LXC {guest['id']}: invalid Proxmox status JSON: {exc}") from exc
+        if not isinstance(status, dict) or status.get('status') != 'stopped':
+            raise ControlError(f"LXC {guest['id']}: cgroup missing/unpopulated but Proxmox did not confirm stopped: {status!r}")
+        events_path = self.cgroups / str(guest['id']) / 'cgroup.events'
+        try:
+            events = dict(line.split() for line in events_path.read_text().splitlines())
+        except FileNotFoundError:
+            events = None
+        if events is not None and events.get('populated') != '0':
+            raise ControlError(f"LXC {guest['id']}: cgroup changed or contradicts stopped status; retry")
+        return {'state': 'stopped', 'pid': None}
+
     def verify(self, guest, action):
         wanted = 'paused' if action == 'freeze' else 'running'
         deadline = time.monotonic() + self.timeout
         while True:
             actual = self.state(guest)['state']
+            if actual == 'stopped':
+                raise ControlError(f"{guest['kind']} {guest['id']}: stopped during operation; retry")
             if actual == wanted:
                 return
             remaining = deadline - time.monotonic()
@@ -408,6 +437,8 @@ class GuestControl:
 
     def change(self, guest, action):
         before = self.state(guest)['state']
+        if before == 'stopped':
+            raise ControlError(f"{guest['kind']} {guest['id']}: stopped during operation; never auto-starting")
         wanted = 'paused' if action == 'freeze' else 'running'
         if before != wanted:
             if guest['kind'] == 'lxc':
@@ -446,7 +477,7 @@ class Controller:
     def execute(self, guests, action, gpu_only=False, no_gpu=False):
         self.record.update(status='in_progress', action=action,
                            mode='gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'),
-                           targets=[f"{g['kind']}:{g['id']}" for g in guests], errors=[])
+                           targets=[f"{g['kind']}:{g['id']}" for g in guests], errors=[], skipped=[])
         try:
             self.save()
             self._execute(guests, action, gpu_only, no_gpu)
@@ -470,12 +501,23 @@ class Controller:
 
     def _execute(self, guests, action, gpu_only, no_gpu):
         plans, initial, cached = {}, {}, set()
-        for g in guests:
+        selected = guests
+        guests, skipped = [], []
+        # Classify all targets before GPU discovery or any workload mutation.
+        for g in selected:
             key = f"{g['kind']}:{g['id']}"
             if g['config'].get('lock'):
                 raise ControlError(f"{key}: Proxmox lock={g['config']['lock']}; refusing operation")
-            if not gpu_only or g['kind'] == 'qemu':
-                initial[key] = self.cpu.state(g)
+            initial[key] = self.cpu.state(g)
+            if initial[key]['state'] == 'stopped':
+                skipped.append(g)
+                self.record['receipts'].pop(key, None)
+                self.record['skipped'].append(dict(guest_summary(g), reason='stopped'))
+            else:
+                guests.append(g)
+        self.save()
+        for g in guests:
+            key = f"{g['kind']}:{g['id']}"
             if no_gpu:
                 plans[key] = []
             elif not gpu_only and g['kind'] == 'qemu' and initial[key]['state'] == 'paused':
@@ -500,12 +542,14 @@ class Controller:
                 if gpu_only and g['kind'] == 'qemu' and initial[key]['state'] != 'running':
                     raise ControlError(f'{key}: GPU-only requires a running VM; will not resume vCPUs')
                 plans[key] = self.gpu.plan(g)
-        if gpu_only and not any(plans.values()):
+        if gpu_only and guests and not any(plans.values()):
             raise ControlError('GPU-only selection contains no supported NVIDIA GPUs')
         applied, errors, gpu_errors = set(), [], {}
         for g in guests:
             key = f"{g['kind']}:{g['id']}"
             try:
+                if self.cpu.state(g)['state'] == 'stopped':
+                    raise ControlError('Guest stopped after preflight; retry')
                 if key in cached:
                     self.cpu.verify(g, action)
                     continue
@@ -522,6 +566,8 @@ class Controller:
                     if gpu['key'] in gpu_errors:
                         raise ControlError(f"Shared GPU {gpu['key']} failed earlier; not retrying: {gpu_errors[gpu['key']]}")
                     if gpu['key'] not in applied:
+                        if self.cpu.state(g)['state'] == 'stopped':
+                            raise ControlError('Guest stopped before GPU mutation; retry')
                         try:
                             self.gpu.apply(gpu, action)
                             self.gpu.verify(gpu)
@@ -552,8 +598,8 @@ class Controller:
                     self.cpu.verify(g, action)
                     if g['kind'] == 'qemu' and self.cpu.state(g).get('pid') != initial[key].get('pid'):
                         raise ControlError('VM process changed during operation')
-                elif g['kind'] == 'qemu' and self.cpu.state(g) != initial[key]:
-                    raise ControlError('VM CPU state changed externally during GPU-only operation')
+                elif self.cpu.state(g) != initial[key]:
+                    raise ControlError('Guest CPU state changed externally during GPU-only operation')
                 for gpu in plans[key] or []:
                     # A paused QGA is unreachable; the persisted receipt records
                     # successful commands before pause, not a live clock readback.
@@ -563,12 +609,22 @@ class Controller:
                     verified.add(gpu['key'])
             except Exception as exc:
                 errors.append(f'final {key}: {exc}')
+        for g in skipped:
+            try:
+                if self.cpu.state(g)['state'] != 'stopped':
+                    raise ControlError('Skipped guest started during operation; retry')
+            except Exception as exc:
+                errors.append(f"final {g['kind']}:{g['id']}: {exc}")
         current = self.rediscover()
         identity = lambda entries: [(g['kind'], g['id'], fingerprint(g)) for g in entries]
-        if identity(current) != identity(guests):
+        if identity(current) != identity(selected):
             errors.append('Tag selection or guest configuration changed during operation; retry')
         if errors:
             raise ControlError('; '.join(errors))
+
+
+def guest_summary(guest):
+    return {key: guest[key] for key in ('kind', 'id', 'name')}
 
 
 DEFAULTS = {'tag': 'heater', 'gpu_only': False, 'no_gpu': True, 'memory_clock': 405,
@@ -697,14 +753,22 @@ def main(argv=None):
         action = 'freeze' if args.action in ('freeze','f','off') else 'thaw'
         with operation_lock(directory, settings['lock_timeout']):
             guests = select()
-            summary = [{'kind':g['kind'], 'id':g['id'], 'name':g['name']} for g in guests]
+            summary = [guest_summary(g) for g in guests]
             if args.action == 'list':
                 print(json.dumps(summary, indent=2))
                 return 0
             if args.action in ('check-frozen','check-thawed'):
+                skipped = []
                 for g in guests:
-                    cpu.verify(g, 'freeze' if args.action == 'check-frozen' else 'thaw')
-                print(json.dumps({'verified':args.action, 'targets':summary}))
+                    if cpu.state(g)['state'] == 'stopped':
+                        skipped.append(dict(guest_summary(g), reason='stopped'))
+                    else:
+                        cpu.verify(g, 'freeze' if args.action == 'check-frozen' else 'thaw')
+                skipped_ids = {(g['kind'], g['id']) for g in skipped}
+                for g in guests:
+                    if (g['kind'], g['id']) in skipped_ids and cpu.state(g)['state'] != 'stopped':
+                        raise ControlError(f"{g['kind']}:{g['id']}: Skipped guest started during verification; retry")
+                print(json.dumps({'verified':args.action, 'targets':summary, 'skipped':skipped}))
                 return 0
             gpu = None
             if not no_gpu:
@@ -712,18 +776,24 @@ def main(argv=None):
                 if args.gpu_indices and args.gpu_indices != 'auto':
                     if guests[0]['kind'] != 'lxc' or not re.fullmatch(r'[0-9]+(?:,[0-9]+)*', args.gpu_indices):
                         raise ControlError('-g requires an LXC and comma-separated host GPU indices')
-                    explicit = gpu.explicit([int(n) for n in args.gpu_indices.split(',')])
-                    gpu.plan = lambda guest: explicit
+                    # Resolve indices lazily: stopped selections must not invoke NVIDIA.
+                    indices = [int(n) for n in args.gpu_indices.split(',')]
+                    gpu.plan = lambda guest: gpu.explicit(indices)
             if args.dry_run or args.action == 'detect-gpus':
+                skipped = []
                 for g, entry in zip(guests, summary):
-                    entry['gpus'] = [] if no_gpu else gpu.plan(g)
-                print(json.dumps({'mode':'gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'), 'targets':summary}, indent=2))
+                    entry['state'] = cpu.state(g)['state']
+                    if entry['state'] == 'stopped':
+                        skipped.append(dict(guest_summary(g), reason='stopped'))
+                    entry['gpus'] = [] if no_gpu or entry['state'] == 'stopped' else gpu.plan(g)
+                print(json.dumps({'mode':'gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'),
+                                  'targets':summary, 'skipped':skipped}, indent=2))
                 return 0
-            Controller(cpu, gpu, settings, directory, select).execute(
-                guests, action, gpu_only=gpu_only, no_gpu=no_gpu)
+            controller = Controller(cpu, gpu, settings, directory, select)
+            controller.execute(guests, action, gpu_only=gpu_only, no_gpu=no_gpu)
             print(json.dumps({'status':'ok', 'action':action,
                               'mode':'gpu-only' if gpu_only else ('cpu-only' if no_gpu else 'gpu'),
-                              'targets':summary}))
+                              'targets':summary, 'skipped':controller.record['skipped']}))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f'ERR: {exc}', file=sys.stderr)
